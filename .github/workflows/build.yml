@@ -1,4 +1,4 @@
-name: MissionControl 0.16.1 Wii Guitar (experimental)
+name: MissionControl 0.16.1 Wii Guitar (experimental v2)
 
 on:
   workflow_dispatch:
@@ -18,7 +18,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          dkp-pacman -S --needed --noconfirm switch-libjpeg-turbo
+          dkp-pacman -Syu --needed --noconfirm switch-libjpeg-turbo
           git clone --branch v0.16.1 --single-branch https://github.com/ndeadly/MissionControl.git mc
           git -C mc switch -c wii-guitar
           git -C mc submodule update --init --recursive
@@ -26,6 +26,46 @@ jobs:
           mkdir -p output
           { git -C mc rev-parse HEAD; git -C hero rev-parse HEAD; git -C mc submodule status --recursive; } > output/source-revisions.txt
           cp hero/integrations/missioncontrol/wii_guitar.hpp mc/mc_mitm/source/controllers/
+      - name: Verify and synchronize libnx
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            dkp-pacman -Q libnx || true
+            "$DEVKITA64/bin/aarch64-none-elf-g++" --version
+            git -C mc/lib/libnx rev-parse HEAD
+          } > output/toolchain.txt
+          cat output/toolchain.txt
+          header="$DEVKITPRO/libnx/include/switch/services/fs.h"
+          lib="$DEVKITPRO/libnx/lib/libnx.a"
+          nm="$DEVKITA64/bin/aarch64-none-elf-nm"
+          symbol=fsStorageForBatchReadGetSize
+          compatible() {
+            test -f "$header" && test -f "$lib" &&
+              grep -q "$symbol" "$header" &&
+              "$nm" -g --defined-only "$lib" > output/libnx-symbols.txt &&
+              grep -Eq "[[:space:]]T[[:space:]]$symbol$" output/libnx-symbols.txt
+          }
+          if ! compatible; then
+            echo 'Installed libnx lacks the API; checking the pinned source.'
+            if ! grep -q "$symbol" mc/lib/libnx/nx/include/switch/services/fs.h; then
+              echo 'Pinned libnx also lacks the API; fetching official libnx master.'
+              git -C mc/lib/libnx fetch origin master
+              git -C mc/lib/libnx checkout --detach FETCH_HEAD
+            fi
+            grep -n "$symbol" mc/lib/libnx/nx/include/switch/services/fs.h
+            git -C mc/lib/libnx rev-parse HEAD | tee output/libnx-built-revision.txt
+            make -C mc/lib/libnx -j2 2>&1 | tee output/libnx-build.log
+            make -C mc/lib/libnx install 2>&1 | tee output/libnx-install.log
+          fi
+          if ! compatible; then
+            echo 'ERROR: libnx header or compiled library still lacks the required API.'
+            exit 1
+          fi
+          grep -n "$symbol" "$header"
+          grep -E "[[:space:]]T[[:space:]]$symbol$" output/libnx-symbols.txt
+          git -C mc submodule status --recursive > output/final-submodule-revisions.txt
+          echo 'libnx header and binary both contain the required API.'
       - name: Adapt guitar support to 0.16.1
         shell: bash
         run: |
@@ -150,6 +190,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: MissionControl-0.16.1-Wii-Guitar-experimental
+          name: MissionControl-0.16.1-Wii-Guitar-experimental-v2
           path: output/
           if-no-files-found: warn
+
