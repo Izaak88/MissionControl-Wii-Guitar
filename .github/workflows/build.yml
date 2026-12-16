@@ -1,0 +1,155 @@
+name: MissionControl 0.16.1 Wii Guitar (experimental)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: devkitpro/devkita64:latest
+    env:
+      DEVKITPRO: /opt/devkitpro
+      DEVKITA64: /opt/devkitpro/devkitA64
+    steps:
+      - name: Download sources and dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          dkp-pacman -S --needed --noconfirm switch-libjpeg-turbo
+          git clone --branch v0.16.1 --single-branch https://github.com/ndeadly/MissionControl.git mc
+          git -C mc switch -c wii-guitar
+          git -C mc submodule update --init --recursive
+          git clone --depth 1 https://github.com/R-drg/switch-hero.git hero
+          mkdir -p output
+          { git -C mc rev-parse HEAD; git -C hero rev-parse HEAD; git -C mc submodule status --recursive; } > output/source-revisions.txt
+          cp hero/integrations/missioncontrol/wii_guitar.hpp mc/mc_mitm/source/controllers/
+      - name: Adapt guitar support to 0.16.1
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          p = Path('mc/mc_mitm/source/controllers')
+          cpp = p / 'wii_controller.cpp'
+          hpp = p / 'wii_controller.hpp'
+          c, h = cpp.read_text(), hpp.read_text()
+          def replace_once(s, old, new):
+              # Permit extra blank lines between known source lines, not arbitrary code.
+              pattern = r'\n(?:[ \t]*\n)*'.join(re.escape(line) for line in old.split('\n') if line.strip())
+              matches = list(re.finditer(pattern, s))
+              if len(matches) != 1:
+                  raise RuntimeError(f'Expected one matching anchor, found {len(matches)}: {old!r}')
+              m = matches[0]
+              return s[:m.start()] + new + s[m.end():]
+          h = replace_once(h, '        WiiExtensionController_TaTaCon,', '        WiiExtensionController_Guitar,\n        WiiExtensionController_TaTaCon,')
+          h = replace_once(h, '            void MapTaTaConExtension(const u8 ext[]);', '            void MapGuitarExtension(const u8 ext[]);\n            void MapTaTaConExtension(const u8 ext[]);')
+          c = replace_once(c, '#include "wii_controller.hpp"', '#include "wii_controller.hpp"\n#include "wii_guitar.hpp"')
+          # Core Wiimote buttons: do not overwrite the fret/strum state.
+          anchor = '        SwitchButtons button_state = m_buttons;\n        if (m_orientation == WiiControllerOrientation_Horizontal) {'
+          c = replace_once(c, anchor, '''        SwitchButtons button_state = m_buttons;
+                  if (m_extension == WiiExtensionController_Guitar) {
+                      button_state.Assign(SwitchButton::A, buttons->A);
+                      button_state.Assign(SwitchButton::Y, buttons->one);
+                      button_state.Assign(SwitchButton::Minus, buttons->minus);
+                      button_state.Assign(SwitchButton::Plus, buttons->plus);
+                      button_state.Assign(SwitchButton::Home, buttons->home);
+                      m_buttons = button_state;
+                      return;
+                  }
+                  if (m_orientation == WiiControllerOrientation_Horizontal) {''')
+          c = replace_once(c, '            case WiiExtensionController_TaTaCon:\n                this->MapTaTaConExtension(ext); break;', '            case WiiExtensionController_Guitar:\n                this->MapGuitarExtension(ext); break;\n            case WiiExtensionController_TaTaCon:\n                this->MapTaTaConExtension(ext); break;')
+          anchor = '    void WiiController::MapNunchuckExtension(const u8 ext[]) {'
+          c = replace_once(c, anchor, '''    void WiiController::MapGuitarExtension(const u8 ext[]) {
+                  const auto guitar = fret::decodeWiiGuitar(ext, 6);
+                  SwitchButtons state = m_buttons;
+                  state.Assign(SwitchButton::L,  (guitar.frets & 1u) != 0);
+                  state.Assign(SwitchButton::ZL, (guitar.frets & 2u) != 0);
+                  state.Assign(SwitchButton::R,  (guitar.frets & 4u) != 0);
+                  state.Assign(SwitchButton::ZR, (guitar.frets & 8u) != 0);
+                  state.Assign(SwitchButton::B,  (guitar.frets & 16u) != 0);
+                  state.Assign(SwitchButton::Up, guitar.up);
+                  state.Assign(SwitchButton::Down, guitar.down);
+                  state.Assign(SwitchButton::Left, guitar.left);
+                  state.Assign(SwitchButton::Right, guitar.right);
+                  state.SetIf(SwitchButton::Plus, guitar.plus);
+                  state.Assign(SwitchButton::X, guitar.minus);
+                  m_buttons = state;
+                  constexpr auto center = SwitchAnalogStick::CenterValue;
+                  constexpr auto max = SwitchAnalogStick::MaximumValue;
+                  m_right_stick.SetValues(static_cast<u16>(center + guitar.whammy * (max - center)), center);
+              }
+
+              void WiiController::MapNunchuckExtension(const u8 ext[]) {''')
+          # Recognize the direct guitar extension and clear stale inputs.
+          c = replace_once(c, 'if ((extension == WiiExtensionController_None)) {', 'if (extension == WiiExtensionController_None || extension == WiiExtensionController_Unrecognised) {')
+          c = replace_once(c, '                if (m_extension != extension) {\n                    switch (extension) {', '                if (m_extension != extension) {\n                    if (m_extension == WiiExtensionController_Guitar || extension == WiiExtensionController_Guitar) this->Reset();\n                    switch (extension) {')
+          c = replace_once(c, '                        case WiiExtensionController_ClassicPro:\n                        case WiiExtensionController_TaTaCon:', '                        case WiiExtensionController_ClassicPro:\n                        case WiiExtensionController_Guitar:\n                        case WiiExtensionController_TaTaCon:')
+          c = replace_once(c, '                case 0xa4200111:', '                case 0xA4200103:\n                    return WiiExtensionController_Guitar;\n                case 0xa4200111:')
+          # A guitar has no compatible MotionPlus passthrough report. Avoid
+          # enabling MotionPlus when a guitar is already visible.
+          anchor = '                        if (mp_status == MotionPlusStatus_Uninitialised) {\n                            R_TRY(this->InitializeMotionPlus());\n                        }\n\n                        R_TRY(this->ActivateMotionPlus());\n\n                        R_SUCCEED();'
+          c = replace_once(c, anchor, '''                        R_TRY(this->InitializeStandardExtension());
+                              if (this->GetExtensionControllerType() != WiiExtensionController_Guitar) {
+                                  if (mp_status == MotionPlusStatus_Uninitialised) {
+                                      R_TRY(this->InitializeMotionPlus());
+                                  }
+                                  R_TRY(this->ActivateMotionPlus());
+                                  R_SUCCEED();
+                              }''')
+          anchor = '                        case WiiExtensionController_MotionPlusNunchuckPassthrough:\n                        case WiiExtensionController_MotionPlusClassicControllerPassthrough:'
+          c = replace_once(c, anchor, '''                        case WiiExtensionController_MotionPlusClassicControllerPassthrough:
+                                  R_TRY(this->InitializeStandardExtension());
+                                  if (this->GetExtensionControllerType() == WiiExtensionController_Guitar) {
+                                      extension = WiiExtensionController_Guitar;
+                                  } else {
+                                      R_TRY(this->ActivateMotionPlusClassicPassthrough());
+                                  }
+                                  m_orientation = WiiControllerOrientation_Vertical;
+                                  R_TRY(this->SetReportMode(0x35));
+                                  break;
+                              case WiiExtensionController_MotionPlusNunchuckPassthrough:''')
+          anchor = '                                R_TRY(this->ActivateMotionPlusNunchuckPassthrough());\n                            } else {'
+          c = replace_once(c, anchor, '''                                R_TRY(this->ActivateMotionPlusNunchuckPassthrough());
+                                      } else if (extension == WiiExtensionController_Guitar) {
+                                          this->Reset();
+                                          m_extension = WiiExtensionController_Guitar;
+                                          m_orientation = WiiControllerOrientation_Vertical;
+                                          R_TRY(this->SetReportMode(0x35));
+                                      } else {''')
+          anchor = '                if ((mp_status == MotionPlusStatus_None) || !m_enable_motion) {\n                    m_extension = WiiExtensionController_None;\n                    m_orientation = WiiControllerOrientation_Horizontal;\n                    R_TRY(this->SetReportMode(0x31));'
+          c = replace_once(c, anchor, '''                if ((mp_status == MotionPlusStatus_None) || !m_enable_motion || m_extension == WiiExtensionController_Guitar) {
+                              const bool was_guitar = m_extension == WiiExtensionController_Guitar;
+                              if (was_guitar) this->Reset();
+                              m_extension = WiiExtensionController_None;
+                              m_orientation = WiiControllerOrientation_Horizontal;
+                              R_TRY(this->SetReportMode(0x31));
+                              if (was_guitar && mp_status != MotionPlusStatus_None && m_enable_motion) {
+                                  os::SleepThread(ams::TimeSpan::FromMilliSeconds(250));
+                                  R_TRY(this->QueryStatus());
+                              }''')
+          cpp.write_text(c)
+          hpp.write_text(h)
+          print('All adaptation anchors matched successfully.')
+          PY
+          git -C mc add -N mc_mitm/source/controllers/wii_guitar.hpp
+          git -C mc diff --check
+          git -C mc diff > output/wii-guitar-0.16.1.patch
+      - name: Compile and package
+        shell: bash
+        run: |
+          set -euo pipefail
+          make -C mc -j2 GIT_TAG=v0.16.1 dist 2>&1 | tee output/build.log
+          cp mc/dist/MissionControl-*.zip output/
+          (cd output; sha256sum MissionControl-*.zip > SHA256SUMS.txt)
+          unzip -t output/MissionControl-*.zip
+      - name: Upload package and diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: MissionControl-0.16.1-Wii-Guitar-experimental
+          path: output/
+          if-no-files-found: warn
